@@ -17,6 +17,7 @@ LABELS = {
     "untrained": "Untrained",
     "local_only": "Local-only",
     "fedavg": "FedAvg simulation",
+    "phone_fedavg": "Two-phone FedAvg",
     "pooled": "Pooled-data reference",
 }
 SUMMARY_METRICS = (
@@ -401,11 +402,33 @@ def plot_live_validation(
     paths: list[Path],
     output_root: Path,
     target_accuracy: float | None,
+    round_metrics: list[dict[str, str]],
 ) -> None:
     figure, axis = plt.subplots(figsize=(8, 4.5))
     combined_rows: list[dict[str, str]] = []
+    live_runs: dict[tuple[str, str], dict[str, list[dict[str, str]]]] = {}
     for path in paths:
-        rows = [row for row in read_csv(path) if row["event"] == "validation"]
+        file_rows = read_csv(path)
+        if not file_rows:
+            continue
+        client_id = file_rows[0].get("client_id", "")
+        run_id = file_rows[0].get("run_id", "")
+        split_seed = file_rows[0].get("split_seed", "")
+        if client_id and run_id and split_seed:
+            if any(
+                row.get("client_id") != client_id
+                or row.get("run_id") != run_id
+                or row.get("split_seed") != split_seed
+                for row in file_rows
+            ):
+                raise ValueError(f"Live metrics metadata changes within {path}")
+            run_clients = live_runs.setdefault((run_id, split_seed), {})
+            if client_id in run_clients:
+                raise ValueError(
+                    f"More than one live metrics file supplied for client {client_id} in run {run_id}"
+                )
+            run_clients[client_id] = file_rows
+        rows = [row for row in file_rows if row["event"] == "validation"]
         if not rows:
             continue
         rows.sort(key=lambda row: int(row["round"]))
@@ -430,6 +453,74 @@ def plot_live_validation(
     axis.legend()
     figure.tight_layout()
     save_figure(figure, output_root, "live_validation_progress")
+
+    paired_validation_rows = []
+    paired_target_rows = []
+    if live_runs:
+        paired_figure, paired_axis = plt.subplots(figsize=(8, 4.5))
+        for (run_id, split_seed), rows_by_client in sorted(live_runs.items()):
+            if set(rows_by_client) != {"0", "1"}:
+                raise ValueError(f"Run {run_id} must include client 0 and client 1 logs")
+            phone_rows = paired_phone_validation(rows_by_client)
+            shared_markers = [
+                row
+                for row in rows_by_client["0"]
+                if row["event"] == "shared_round_complete"
+            ]
+            phone_rows = attach_shared_times(phone_rows, shared_markers)
+            for row in phone_rows:
+                row.update(run_id=run_id, split_seed=split_seed)
+            paired_validation_rows.extend(phone_rows)
+            paired_axis.plot(
+                [float(row["shared_elapsed_ms"]) / 1000 for row in phone_rows],
+                [float(row["validation_accuracy"]) for row in phone_rows],
+                marker="o",
+                label=f"Two-phone FedAvg ({run_id})",
+            )
+            pooled_rows = [
+                row
+                for row in round_metrics
+                if row["experiment"] == "pooled"
+                and int(row["seed"]) == int(split_seed)
+            ]
+            if pooled_rows:
+                pooled_rows.sort(key=lambda row: int(row["round"]))
+                paired_axis.plot(
+                    [float(row["cumulative_elapsed_ms"]) / 1000 for row in pooled_rows],
+                    [float(row["validation_accuracy"]) for row in pooled_rows],
+                    marker="s",
+                    label=f"Pooled one-device baseline (seed {split_seed})",
+                )
+            if target_accuracy is not None:
+                paired_target_rows.extend(
+                    paired_time_to_target_rows(
+                        phone_rows,
+                        pooled_rows,
+                        run_id,
+                        int(split_seed),
+                        target_accuracy,
+                    )
+                )
+        write_paired_validation(paired_validation_rows, output_root)
+        if target_accuracy is not None:
+            write_paired_time_to_target(paired_target_rows, output_root)
+        if target_accuracy is not None:
+            paired_axis.axhline(
+                target_accuracy,
+                color="#C00000",
+                linestyle="--",
+                label="Chosen target",
+            )
+        paired_axis.set_xlabel("Elapsed time (seconds)")
+        paired_axis.set_ylabel("Combined validation accuracy")
+        paired_axis.set_ylim(0, 1)
+        paired_axis.set_title(
+            "Time-to-accuracy: coordinator wall clock vs one-device pooled baseline"
+        )
+        paired_axis.grid(alpha=0.25)
+        paired_axis.legend()
+        paired_figure.tight_layout()
+        save_figure(paired_figure, output_root, "paired_time_to_accuracy")
 
     if target_accuracy is not None:
         fieldnames = [
@@ -471,7 +562,168 @@ def plot_live_validation(
                 )
 
 
+def paired_phone_validation(
+    rows_by_client: dict[str, list[dict[str, str]]],
+) -> list[dict[str, str]]:
+    validation_by_client = {}
+    for client_id in ("0", "1"):
+        rows = [
+            row for row in rows_by_client[client_id]
+            if row["event"] == "validation"
+        ]
+        by_round = {int(row["round"]): row for row in rows}
+        if len(by_round) != len(rows) or not by_round:
+            raise ValueError(f"Client {client_id} has missing or duplicate validation rounds")
+        if len({int(row["validation_samples"]) for row in rows}) != 1:
+            raise ValueError(f"Client {client_id} validation sample count changes by round")
+        validation_by_client[client_id] = by_round
+    if set(validation_by_client["0"]) != set(validation_by_client["1"]):
+        raise ValueError("Phone validation logs do not cover the same rounds")
+
+    combined = []
+    for round_number in sorted(validation_by_client["0"]):
+        client_rows = [
+            validation_by_client[client_id][round_number]
+            for client_id in ("0", "1")
+        ]
+        if any(int(row["validation_samples"]) <= 0 for row in client_rows):
+            raise ValueError(f"Round {round_number} has an invalid validation sample count")
+        sample_count = sum(int(row["validation_samples"]) for row in client_rows)
+        if sample_count <= 0:
+            raise ValueError(f"Round {round_number} has no validation examples")
+        combined.append(
+            {
+                "round": str(round_number),
+                "validation_samples": str(sample_count),
+                "validation_accuracy": f"{sum(int(row['validation_samples']) * float(row['validation_accuracy']) for row in client_rows) / sample_count:.9f}",
+                "validation_cross_entropy": f"{sum(int(row['validation_samples']) * float(row['validation_cross_entropy']) for row in client_rows) / sample_count:.9f}",
+            }
+        )
+    return combined
+
+
+def attach_shared_times(
+    rows: list[dict[str, str]],
+    shared_markers: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    times = {int(row["round"]): row for row in shared_markers}
+    if len(times) != len(shared_markers) or set(times) != {
+        int(row["round"]) for row in rows
+    }:
+        raise ValueError("Coordinator shared-round markers do not match validation rounds")
+    elapsed_values = [
+        float(times[int(row["round"])]["cumulative_active_ms"])
+        for row in rows
+    ]
+    if (
+        not elapsed_values
+        or any(value <= 0 for value in elapsed_values)
+        or any(
+            later <= earlier
+            for earlier, later in zip(elapsed_values, elapsed_values[1:])
+        )
+    ):
+        raise ValueError("Coordinator shared-round times must be positive and increasing")
+    for row in rows:
+        elapsed = times[int(row["round"])]["cumulative_active_ms"]
+        if not elapsed:
+            raise ValueError(f"Shared wall-clock time missing for round {row['round']}")
+        row["shared_elapsed_ms"] = elapsed
+    return rows
+
+
+def write_paired_validation(
+    rows: list[dict[str, str]],
+    output_root: Path,
+) -> None:
+    with (output_root / "paired_validation_metrics.csv").open(
+        "w", newline="", encoding="utf-8"
+    ) as file:
+        fieldnames = [
+            "run_id",
+            "split_seed",
+            "round",
+            "validation_samples",
+            "validation_accuracy",
+            "validation_cross_entropy",
+            "shared_elapsed_ms",
+        ]
+        writer = csv.DictWriter(file, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+
+
+def paired_time_to_target_rows(
+    phone_rows: list[dict[str, str]],
+    pooled_rows: list[dict[str, str]],
+    run_id: str,
+    seed: int,
+    target_accuracy: float,
+) -> list[dict[str, str]]:
+    phone_reached = next(
+        (
+            row for row in phone_rows
+            if float(row["validation_accuracy"]) >= target_accuracy
+        ),
+        None,
+    )
+    pooled_rows = sorted(pooled_rows, key=lambda row: int(row["round"]))
+    pooled_reached = next(
+        (
+            row for row in pooled_rows
+            if float(row["validation_accuracy"]) >= target_accuracy
+        ),
+        None,
+    )
+    rows = [
+        {
+            "condition": "two_phone_fedavg",
+            "run_id": run_id,
+            "seed": seed,
+            "target_validation_accuracy": f"{target_accuracy:.6f}",
+            "reached": phone_reached is not None,
+            "round": "" if phone_reached is None else phone_reached["round"],
+            "elapsed_ms": (
+                "" if phone_reached is None else phone_reached["shared_elapsed_ms"]
+            ),
+            "timing_note": "Manual coordinator wall clock; includes operator delay.",
+        }
+    ]
+    if pooled_rows:
+        rows.append(
+            {
+                "condition": "pooled_one_device",
+                "run_id": run_id,
+                "seed": seed,
+                "target_validation_accuracy": f"{target_accuracy:.6f}",
+                "reached": pooled_reached is not None,
+                "round": "" if pooled_reached is None else pooled_reached["round"],
+                "elapsed_ms": (
+                    ""
+                    if pooled_reached is None
+                    else pooled_reached["cumulative_elapsed_ms"]
+                ),
+                "timing_note": "One-device training and validation elapsed time.",
+            }
+        )
+    return rows
+
+
+def write_paired_time_to_target(
+    rows: list[dict[str, str]],
+    output_root: Path,
+) -> None:
+    with (output_root / "paired_time_to_target.csv").open(
+        "w", newline="", encoding="utf-8"
+    ) as file:
+        writer = csv.DictWriter(file, fieldnames=rows[0].keys())
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def main() -> None:
+    global EXPERIMENTS
     parser = argparse.ArgumentParser()
     parser.add_argument("result_directory", type=Path)
     parser.add_argument("--metadata", type=Path)
@@ -539,6 +791,8 @@ def main() -> None:
         raise ValueError("Each experiment result directory must use a distinct training seed")
     if run_directories and (not metrics or not losses or not round_metrics):
         raise ValueError("Experiment metrics, training loss, or round data is empty")
+    if any(row["experiment"] == "phone_fedavg" for row in metrics):
+        EXPERIMENTS += ("phone_fedavg",)
     for experiment in (EXPERIMENTS if run_directories else ()):
         experiment_seeds = {
             int(row["seed"]) for row in metrics if row["experiment"] == experiment
@@ -566,7 +820,12 @@ def main() -> None:
         if args.target_accuracy is not None:
             write_time_to_target(round_metrics, output_root, args.target_accuracy)
     if args.live_metrics:
-        plot_live_validation(args.live_metrics, output_root, args.target_accuracy)
+        plot_live_validation(
+            args.live_metrics,
+            output_root,
+            args.target_accuracy,
+            round_metrics,
+        )
     print(f"Plots written to {output_root}")
 
 

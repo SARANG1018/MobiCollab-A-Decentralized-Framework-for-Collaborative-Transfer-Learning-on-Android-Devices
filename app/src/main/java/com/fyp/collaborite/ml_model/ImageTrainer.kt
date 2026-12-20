@@ -396,22 +396,54 @@ class TransferLearningHelper(
 
     // Process input image and add the output into list samples which are
     // ready for training.
-    fun addSample(image: Bitmap, className: String, rotation: Int) {
-        synchronized(lock) {
+    fun addSample(image: Bitmap, className: String, rotation: Int): AddedTrainingSample? {
+        val sample = extractTrainingFeatures(image, rotation) ?: return null
+        addBottleneckSample(sample.bottleneck, className)
+        return sample
+    }
+
+    fun extractTrainingFeatures(
+        image: Bitmap,
+        rotation: Int
+    ): AddedTrainingSample? {
+        return synchronized(lock) {
             if (interpreter == null) {
-                setupModelPersonalization()
+                if (!setupModelPersonalization()) return@synchronized null
             }
-            processInputImage(image, rotation)?.let { tensorImage ->
-                val bottleneck = loadBottleneck(tensorImage)
-                trainingSamples.add(
-                    TrainingSample(
-                        bottleneck,
-                        encoding(classes.getValue(className))
-                    )
-                )
-                Log.d(TAG, "[SAMPLE] Added class=$className, total=${trainingSamples.size}, bottleneck[0..2]=${bottleneck.take(3)}")
-            }
+            val featureStartedAt = SystemClock.elapsedRealtimeNanos()
+            val tensorImage = processInputImage(image, rotation) ?: return@synchronized null
+            val bottleneck = loadBottleneck(tensorImage)
+            val featureExtractionNanos =
+                SystemClock.elapsedRealtimeNanos() - featureStartedAt
+            AddedTrainingSample(bottleneck.copyOf(), featureExtractionNanos)
         }
+    }
+
+    fun addBottleneckSample(bottleneck: FloatArray, className: String) {
+        synchronized(lock) {
+            require(bottleneck.size == BOTTLENECK_SIZE) {
+                "Expected $BOTTLENECK_SIZE feature values, got ${bottleneck.size}"
+            }
+            require(bottleneck.all(Float::isFinite)) { "Features must be finite" }
+            addBottleneckSampleLocked(bottleneck, className)
+        }
+    }
+
+    fun clearTrainingSamples() {
+        synchronized(lock) {
+            trainingSamples.clear()
+        }
+    }
+
+    private fun addBottleneckSampleLocked(bottleneck: FloatArray, className: String) {
+        val classIndex = classes[className]
+            ?: throw IllegalArgumentException("Unsupported class label: $className")
+        trainingSamples.add(
+            TrainingSample(
+                bottleneck.copyOf(),
+                encoding(classIndex)
+            )
+        )
     }
 
     // Start training process
@@ -708,6 +740,11 @@ class TransferLearningHelper(
     }
 
     data class TrainingSample(val bottleneck: FloatArray, val label: FloatArray)
+
+    data class AddedTrainingSample(
+        val bottleneck: FloatArray,
+        val featureExtractionNanos: Long
+    )
 
     data class ModelWeights(
         val ws: Array<FloatArray>,

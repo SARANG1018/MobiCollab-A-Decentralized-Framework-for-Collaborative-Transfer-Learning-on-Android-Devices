@@ -1,6 +1,7 @@
 param(
-    [ValidateSet("cifar10-smoke", "flowers")]
+    [ValidateSet("cifar10-smoke", "flowers", "captured")]
     [string]$Dataset = "cifar10-smoke",
+    [string]$CapturedDatasetRoot,
     [ValidateSet("iid", "label_skew")]
     [string]$Partition = "iid",
     [int[]]$Seeds = @(42, 43, 44),
@@ -52,16 +53,46 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $metadataPath = Join-Path $datasetRoot "metadata.json"
-$needsPreparation = -not (Test-Path (Join-Path $datasetRoot "manifest.tsv"))
-if (-not $needsPreparation -and (Test-Path $metadataPath)) {
-    $currentMetadata = Get-Content $metadataPath -Raw | ConvertFrom-Json
-    $needsPreparation = $currentMetadata.seed -ne $SplitSeed -or
-        $currentMetadata.preparation_version -ne 3
-}
-if ($needsPreparation) {
-    & $pythonExe (Join-Path $inferenceRoot "prepare_datasets.py") --dataset $Dataset --seed $SplitSeed
-    if ($LASTEXITCODE -ne 0) {
-        throw "Dataset preparation failed."
+if ($Dataset -eq "captured") {
+    if ([string]::IsNullOrWhiteSpace($CapturedDatasetRoot)) {
+        throw "Provide -CapturedDatasetRoot for Dataset 'captured'."
+    }
+    if ($Partition -ne "iid") {
+        throw "Captured phone comparisons require -Partition iid."
+    }
+    if ($Seeds.Count -ne 1) {
+        throw "Captured phone comparisons require exactly one seed per physical run."
+    }
+    $datasetRoot = (Resolve-Path $CapturedDatasetRoot).Path
+    $metadataPath = $null
+    $capturedInfo = @{}
+    Get-Content (Join-Path $datasetRoot "run_info.txt") | ForEach-Object {
+        $key, $value = $_ -split "=", 2
+        $capturedInfo[$key] = $value
+    }
+    if ($capturedInfo["run_id"] -notmatch "^[A-Za-z0-9._-]{1,80}$") {
+        throw "Captured dataset run_info.txt has an invalid or missing run ID."
+    }
+    if ($capturedInfo["local_epochs_per_round"] -ne "1") {
+        throw "Captured dataset must record one local epoch per round."
+    }
+    $SplitSeed = [int]$capturedInfo["split_seed"]
+    if ($Seeds[0] -ne $SplitSeed) {
+        throw "For a matched run, the sole -Seeds value must equal the captured split seed ($SplitSeed)."
+    }
+    $Rounds = [int]$capturedInfo["max_rounds"]
+} else {
+    $needsPreparation = -not (Test-Path (Join-Path $datasetRoot "manifest.tsv"))
+    if (-not $needsPreparation -and (Test-Path $metadataPath)) {
+        $currentMetadata = Get-Content $metadataPath -Raw | ConvertFrom-Json
+        $needsPreparation = $currentMetadata.seed -ne $SplitSeed -or
+            $currentMetadata.preparation_version -ne 3
+    }
+    if ($needsPreparation) {
+        & $pythonExe (Join-Path $inferenceRoot "prepare_datasets.py") --dataset $Dataset --seed $SplitSeed
+        if ($LASTEXITCODE -ne 0) {
+            throw "Dataset preparation failed."
+        }
     }
 }
 
@@ -112,6 +143,20 @@ if ($LASTEXITCODE -ne 0) {
 if ($LASTEXITCODE -ne 0) {
     throw "Could not copy dataset images to the device."
 }
+if (Test-Path (Join-Path $datasetRoot "features")) {
+    & $adbExe @adbArgs push (Join-Path $datasetRoot "features") $deviceDatasetRoot
+    if ($LASTEXITCODE -ne 0) {
+        throw "Could not copy saved training features to the device."
+    }
+    if ($Dataset -eq "captured") {
+        & $adbExe @adbArgs push `
+            (Join-Path $datasetRoot "phone_fedavg_weights.ckpt") `
+            "$deviceDatasetRoot/phone_fedavg_weights.ckpt"
+        if ($LASTEXITCODE -ne 0) {
+            throw "Could not copy the final two-phone FedAvg model to the evaluator device."
+        }
+    }
+}
 
 if ($PrepareOnly) {
     Write-Host "Dataset prepared on device $DeviceSerial at $deviceDatasetRoot"
@@ -120,17 +165,32 @@ if ($PrepareOnly) {
 
 New-Item -ItemType Directory -Force -Path $localResultsRoot | Out-Null
 foreach ($seed in $Seeds) {
-    $runId = "$Dataset-$Partition-seed$seed"
-    $deviceResultRoot = "$deviceResultsRoot/$runId"
-    $experimentOutput = & $adbExe @adbArgs shell am instrument -w `
-        -e class com.fyp.collaborite.inference.FederatedInferenceExperimentTest#runDatasetExperiment `
-        -e datasetRoot $deviceDatasetRoot `
-        -e dataset $Dataset `
-        -e partition $Partition `
-        -e seed $seed `
-        -e splitSeed $SplitSeed `
-        -e rounds $Rounds `
-        com.fyp.collaborite.test/androidx.test.runner.AndroidJUnitRunner 2>&1
+    $resultTag = "$Dataset-$Partition-seed$seed"
+    if ($Dataset -eq "captured") {
+        $resultTag = "captured-$($capturedInfo['run_id'])-$Partition-seed$seed"
+    }
+    $deviceResultRoot = "$deviceResultsRoot/$resultTag"
+    $instrumentationArguments = @(
+        "-e", "class",
+        "com.fyp.collaborite.inference.FederatedInferenceExperimentTest#runDatasetExperiment",
+        "-e", "datasetRoot", $deviceDatasetRoot,
+        "-e", "dataset", $Dataset,
+        "-e", "partition", $Partition,
+        "-e", "seed", $seed,
+        "-e", "splitSeed", $SplitSeed,
+        "-e", "rounds", $Rounds
+    )
+    if ($Dataset -eq "captured") {
+        $instrumentationArguments += @("-e", "resultTag", $resultTag)
+    }
+    if ($Dataset -eq "captured") {
+        $instrumentationArguments += @(
+            "-e", "federatedWeightsPath",
+            "$deviceDatasetRoot/phone_fedavg_weights.ckpt"
+        )
+    }
+    $instrumentationArguments += "com.fyp.collaborite.test/androidx.test.runner.AndroidJUnitRunner"
+    $experimentOutput = & $adbExe @adbArgs shell am instrument -w @instrumentationArguments 2>&1
     $experimentOutput | ForEach-Object { Write-Host $_ }
     if ($LASTEXITCODE -ne 0 -or ($experimentOutput -join "`n") -notmatch "OK \(1 test\)") {
         throw "Android inference experiment failed for seed $seed; inspect the instrumentation test output."
@@ -145,11 +205,13 @@ foreach ($seed in $Seeds) {
 $plotArguments = @(
     (Join-Path $inferenceRoot "plot_results.py"),
     $localResultsRoot,
-    "--metadata", $metadataPath,
     "--dataset", $Dataset,
     "--partition", $Partition,
     "--seeds"
 )
+if (-not [string]::IsNullOrWhiteSpace($metadataPath)) {
+    $plotArguments += @("--metadata", $metadataPath)
+}
 $plotArguments += $Seeds
 if ($TargetAccuracy -gt 0) {
     $plotArguments += @(

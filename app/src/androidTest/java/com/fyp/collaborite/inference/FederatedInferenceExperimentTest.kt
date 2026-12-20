@@ -21,7 +21,7 @@ class FederatedInferenceExperimentTest {
         val datasetName = arguments.getString("dataset")
         assumeTrue("Dataset setup is invoked only by the experiment script", !datasetName.isNullOrBlank())
         val validDatasetName = requireNotNull(datasetName)
-        require(validDatasetName in setOf("cifar10-smoke", "flowers"))
+        require(validDatasetName in setOf("cifar10-smoke", "flowers", "captured"))
 
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val datasetRoot = File(
@@ -44,10 +44,23 @@ class FederatedInferenceExperimentTest {
         )
         val datasetRoot = File(datasetRootArgument!!)
         val datasetName = datasetNameArgument!!
-        require(datasetName in setOf("cifar10-smoke", "flowers")) {
+        require(datasetName in setOf("cifar10-smoke", "flowers", "captured")) {
             "Unsupported dataset name: $datasetName"
         }
+        val federatedWeightsPath = arguments.getString("federatedWeightsPath")
+            ?.takeIf { it.isNotBlank() }
+            ?.let(::File)
+        if (datasetName == "captured") {
+            require(federatedWeightsPath != null) {
+                "Captured phone comparison requires final federated weights"
+            }
+        }
         val partition = requireArgument(arguments.getString("partition"), "partition")
+        if (datasetName == "captured") {
+            require(partition == "iid") {
+                "Captured phone comparison uses the merged IID data manifest"
+            }
+        }
         val seed = arguments.getString("seed")?.let {
             it.toLongOrNull() ?: error("Invalid seed: $it")
         } ?: 42L
@@ -57,6 +70,12 @@ class FederatedInferenceExperimentTest {
         val rounds = arguments.getString("rounds")?.let {
             it.toIntOrNull() ?: error("Invalid rounds: $it")
         } ?: 3
+        val resultTag = arguments.getString("resultTag")
+            ?.takeIf { it.isNotBlank() }
+            ?: "$datasetName-$partition-seed$seed"
+        require(resultTag.matches(Regex("[A-Za-z0-9._-]{1,120}"))) {
+            "Invalid result tag: $resultTag"
+        }
         require(partition in setOf("iid", "label_skew"))
         require(rounds > 0) { "rounds must be positive" }
 
@@ -81,7 +100,7 @@ class FederatedInferenceExperimentTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val resultRoot = File(
             context.getExternalFilesDir(null),
-            "inference/results/${datasetName}-${partition}-seed$seed"
+            "inference/results/$resultTag"
         )
         check(resultRoot.mkdirs() || resultRoot.isDirectory) {
             "Could not create results directory: $resultRoot"
@@ -118,6 +137,21 @@ class FederatedInferenceExperimentTest {
             roundMetrics,
             trainingLosses
         )
+        if (federatedWeightsPath != null) {
+            require(federatedWeightsPath.isFile) {
+                "Final federated weights do not exist: $federatedWeightsPath"
+            }
+            runPhoneFedAvg(
+                context,
+                resultRoot,
+                federatedWeightsPath,
+                testExamples,
+                partition,
+                rounds,
+                trainingByClient.values.sumOf { it.size },
+                metrics
+            )
+        }
         runPooled(
             context,
             resultRoot,
@@ -151,11 +185,11 @@ class FederatedInferenceExperimentTest {
             ).plus(roundMetrics).joinToString("\n") + "\n"
         )
         val appVersion = context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        File(resultRoot, "run_info.txt").writeText(
-            listOf(
+        val runInfoLines = mutableListOf(
                 "dataset=$datasetName",
                 "partition=$partition",
                 "seed=$seed",
+                "result_tag=$resultTag",
                 "split_seed=$splitSeed",
                 "rounds=$rounds",
                 "validation_samples=${validationExamples.size}",
@@ -168,8 +202,11 @@ class FederatedInferenceExperimentTest {
                 "android_api=${Build.VERSION.SDK_INT}",
                 "app_version=$appVersion",
                 "model_sha256=${modelAssetSha256(context)}"
-            ).joinToString("\n") + "\n"
-        )
+            )
+        federatedWeightsPath?.let {
+            runInfoLines += "phone_fedavg_weights_sha256=${sha256File(it)}"
+        }
+        File(resultRoot, "run_info.txt").writeText(runInfoLines.joinToString("\n") + "\n")
         assertTrue(File(resultRoot, "metrics.csv").length() > 0)
     }
 
@@ -227,7 +264,7 @@ class FederatedInferenceExperimentTest {
                     val roundElapsedNanos = SystemClock.elapsedRealtimeNanos() - roundStartedAt
                     cumulativeElapsedNanos += roundElapsedNanos
                     trainingLosses.add(lossRow("local_only", clientId, round + 1, loss))
-                    recordRoundEvaluation(
+                    cumulativeElapsedNanos += recordRoundEvaluation(
                         helper,
                         resultRoot,
                         "local_only",
@@ -314,7 +351,7 @@ class FederatedInferenceExperimentTest {
                     SystemClock.elapsedRealtimeNanos() - aggregationStartedAt
                 val roundElapsedNanos = SystemClock.elapsedRealtimeNanos() - roundStartedAt
                 cumulativeElapsedNanos += roundElapsedNanos
-                recordRoundEvaluation(
+                cumulativeElapsedNanos += recordRoundEvaluation(
                     helpers.getValue(clientIds.first()),
                     resultRoot,
                     "fedavg",
@@ -372,7 +409,7 @@ class FederatedInferenceExperimentTest {
                 val roundElapsedNanos = SystemClock.elapsedRealtimeNanos() - roundStartedAt
                 cumulativeElapsedNanos += roundElapsedNanos
                 trainingLosses.add(lossRow("pooled", "all", round + 1, loss))
-                recordRoundEvaluation(
+                cumulativeElapsedNanos += recordRoundEvaluation(
                     helper,
                     resultRoot,
                     "pooled",
@@ -387,6 +424,7 @@ class FederatedInferenceExperimentTest {
                     roundMetrics
                 )
             }
+
             recordEvaluation(
                 helper,
                 resultRoot,
@@ -396,6 +434,37 @@ class FederatedInferenceExperimentTest {
                 partition,
                 rounds,
                 trainingExamples.size,
+                metrics
+            )
+        } finally {
+            helper.close()
+        }
+    }
+
+    private fun runPhoneFedAvg(
+        context: Context,
+        resultRoot: File,
+        weightsFile: File,
+        testExamples: List<DatasetManifestEntry>,
+        partition: String,
+        rounds: Int,
+        trainSamples: Int,
+        metrics: MutableList<String>
+    ) {
+        val helper = newHelper(context, File(resultRoot, "phone_fedavg"))
+        try {
+            check(helper.restoreWeights(weightsFile.absolutePath)) {
+                "Could not load final two-phone FedAvg weights"
+            }
+            recordEvaluation(
+                helper,
+                resultRoot,
+                "phone_fedavg",
+                "two_phones",
+                testExamples,
+                partition,
+                rounds,
+                trainSamples,
                 metrics
             )
         } finally {
@@ -419,12 +488,21 @@ class FederatedInferenceExperimentTest {
         examples: List<DatasetManifestEntry>
     ) {
         examples.forEach { example ->
-            val bitmap = BitmapFactory.decodeFile(example.imageFile.absolutePath)
-                ?: error("Could not decode training image ${example.imageFile}")
-            try {
-                helper.addSample(bitmap, (example.labelIndex + 1).toString(), 0)
-            } finally {
-                bitmap.recycle()
+            val label = (example.labelIndex + 1).toString()
+            val featureFile = example.featureFile
+            if (featureFile != null) {
+                helper.addBottleneckSample(
+                    ResearchRunDataset.readFeatureVector(featureFile),
+                    label
+                )
+            } else {
+                val bitmap = BitmapFactory.decodeFile(example.imageFile.absolutePath)
+                    ?: error("Could not decode training image ${example.imageFile}")
+                try {
+                    helper.addSample(bitmap, label, example.rotationDegrees)
+                } finally {
+                    bitmap.recycle()
+                }
             }
         }
         assertEquals(examples.size, helper.getSampleCount())
@@ -484,8 +562,11 @@ class FederatedInferenceExperimentTest {
         roundElapsedNanos: Long,
         cumulativeElapsedNanos: Long,
         roundMetrics: MutableList<String>
-    ) {
+    ): Long {
+        val validationStartedAt = SystemClock.elapsedRealtimeNanos()
         val score = InferenceEvaluator(helper).evaluate(validationExamples.asSequence()).classification
+        val validationElapsedNanos =
+            SystemClock.elapsedRealtimeNanos() - validationStartedAt
         roundMetrics.add(
             listOf(
                 csv(experimentDatasetName(resultRoot)),
@@ -495,13 +576,14 @@ class FederatedInferenceExperimentTest {
                 round.toString(),
                 decimal(nanosToMs(trainingElapsedNanos)),
                 decimal(nanosToMs(aggregationElapsedNanos)),
-                decimal(nanosToMs(roundElapsedNanos)),
-                decimal(nanosToMs(cumulativeElapsedNanos)),
+                decimal(nanosToMs(roundElapsedNanos + validationElapsedNanos)),
+                decimal(nanosToMs(cumulativeElapsedNanos + validationElapsedNanos)),
                 decimal(score.accuracy),
                 decimal(score.meanCrossEntropy),
                 decimal(score.macroF1)
             ).joinToString(",")
         )
+        return validationElapsedNanos
     }
 
     private fun writeConfusionMatrix(file: File, matrix: List<List<Int>>) {
@@ -526,6 +608,22 @@ class FederatedInferenceExperimentTest {
     private fun modelAssetSha256(context: Context): String {
         val digest = MessageDigest.getInstance("SHA-256")
         context.assets.open("model.tflite").use { input ->
+            val buffer = ByteArray(8192)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+
+        }
+        return digest.digest().joinToString("") {
+            "%02x".format(Locale.US, it.toInt() and 0xff)
+        }
+    }
+
+    private fun sha256File(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
             val buffer = ByteArray(8192)
             while (true) {
                 val count = input.read(buffer)

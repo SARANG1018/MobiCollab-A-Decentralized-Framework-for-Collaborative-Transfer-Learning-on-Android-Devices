@@ -28,7 +28,9 @@ class InferenceEvaluator(private val model: TransferLearningHelper) {
         val warmupBitmap = BitmapFactory.decodeFile(exampleList.first().imageFile.absolutePath)
             ?: throw IllegalArgumentException("Could not decode warm-up image ${exampleList.first().imageFile}")
         try {
-            check(model.classify(warmupBitmap, 0) != null) { "Warm-up inference returned no result" }
+            check(
+                model.classify(warmupBitmap, exampleList.first().rotationDegrees) != null
+            ) { "Warm-up inference returned no result" }
         } finally {
             warmupBitmap.recycle()
         }
@@ -44,7 +46,7 @@ class InferenceEvaluator(private val model: TransferLearningHelper) {
 
             val (categories, latencyNanos) = try {
                 val startedAt = SystemClock.elapsedRealtimeNanos()
-                val result = model.classify(bitmap, 0)
+                val result = model.classify(bitmap, example.rotationDegrees)
                     ?: throw IllegalStateException("Model returned no result for ${example.sampleId}")
                 result to (SystemClock.elapsedRealtimeNanos() - startedAt)
             } finally {

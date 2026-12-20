@@ -2,6 +2,7 @@ package com.fyp.collaborite
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.SystemClock
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Log
@@ -58,8 +59,8 @@ private suspend fun Context.getCameraProvider(): ProcessCameraProvider = suspend
 public fun CameraView(
         outputDirectory: File,
         executor: Executor,
-        onTrueImage: (ImageProxy,String) -> Unit,
-        onFalseImage: (ImageProxy,String) -> Unit,
+        onTrueImage: (ImageProxy,String,Long) -> Unit,
+        onFalseImage: (ImageProxy,String,Long) -> Unit,
         onError: (ImageCaptureException) -> Unit,
         onImageUpdate: (Bitmap,Int)->Unit
     ) {
@@ -201,17 +202,18 @@ public fun CameraView(
 private fun takePhotoAndSaveAsBitmap(
     imageCapture: ImageCapture,
     executor: Executor,
-    onBitmapCaptured: (ImageProxy, String) -> Unit,
+    onBitmapCaptured: (ImageProxy, String, Long) -> Unit,
     onError: (ImageCaptureException) -> Unit,
     className: String
 ) {
+    val requestedAtNanos = SystemClock.elapsedRealtimeNanos()
     imageCapture.takePicture(executor, object : ImageCapture.OnImageCapturedCallback() {
         override fun onError(exception: ImageCaptureException) {
             onError(exception)
         }
 
         override fun onCaptureSuccess(image: ImageProxy) {
-            onBitmapCaptured(image, className)
+            onBitmapCaptured(image, className, requestedAtNanos)
         }
     })
 }

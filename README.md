@@ -2,7 +2,7 @@
 
 MobiCollab is an Android prototype for nearby devices to adapt an image classifier locally and exchange model checkpoints over Google Nearby Connections. Each device performs sample-weighted model aggregation; the current image-training flow does not send captured images.
 
-> **Research status:** The repository describes an implemented software prototype, not a completed empirical study. The project author reports that the app works end to end on devices, but this repository does not report reproducible accuracy, latency, communication, energy, or multi-device scale measurements. Do not treat implementation details as evidence of research novelty or performance.
+> **Research status:** This repository contains a prototype and a reproducible evaluation workflow, not a completed empirical study. No verified physical two-phone accuracy, latency, communication, energy, or scale results are checked in. Do not treat implementation details as evidence of research novelty or performance.
 
 ## Overview
 
@@ -82,6 +82,7 @@ to the local and received weights.
 - Local bottleneck extraction and TensorFlow Lite classifier training
 - Manual checkpoint synchronization and sample-count-weighted FedAvg
 - On-device classification after training
+- Opt-in research runs that persist local samples, use seeded train/validation/test splits, and record run-tagged metrics
 
 ![Training Interface](imgs/training.png)
 
@@ -104,15 +105,17 @@ describe the reported implementation as GPU-accelerated.
 ### Peer discovery and synchronization
 
 1. Devices advertise and discover peers using the Nearby Connections `P2P_STAR` strategy and the app service ID.
-2. The user captures examples locally. The app extracts bottleneck features and retains the resulting labeled training samples in memory on that device.
+2. In the regular app flow, captured bottleneck samples remain in memory. In the opt-in research flow, each phone also saves the captured JPEG, extracted feature vector, label, split, rotation, timestamp, and content hashes in app-specific storage.
 3. The user starts local training and later taps **Sync**. The app pauses active training, saves the model checkpoint, and sends it with the local sample count to connected peers.
 4. A device waits for connected peers to reply (up to 60 seconds); a timeout aborts synchronization rather than aggregating a partial set.
 5. Each device that receives the expected peer checkpoints computes a sample-count-weighted average locally and injects the result into its model.
 
-The current training payload path exchanges model checkpoints and sample counts,
-not captured images or raw training samples. This is data locality, not a formal
-privacy guarantee: model updates leave each device, and the repository does not
-implement differential privacy or secure aggregation.
+The training payload path exchanges model checkpoints and sample counts, not
+captured images or raw training samples. Research payloads also tag the run,
+client, split seed, round budget, and model-asset hash so mismatched runs are
+rejected. This is data locality, not a formal privacy guarantee: model updates
+leave each device, and the repository does not implement differential privacy
+or secure aggregation.
 
 ![Image Capture Categories](imgs/capt_img_catg_1.png)
 ![Image Capture Categories](imgs/capt_img_catg_2.png)
@@ -127,10 +130,18 @@ model's bottleneck output is represented in the implementation as
 
 **Training behavior:**
 
-- The Train action requires at least 20 locally collected samples.
+- In the regular app flow, Train requires at least 20 locally collected samples.
 - Samples are shuffled and processed in batches of up to 20.
 - Training continues until paused (Sync pauses it); the UI reports average batch loss.
-- The app does not calculate a held-out test metric during this process.
+- The research flow instead runs exactly one local epoch for each Train press and
+  requires the configured round budget to complete before final evaluation/export.
+- Research captures are stratified per class with a seeded 70/15/15
+  train/validation/test split. Each phone needs every class in all three splits
+  and at least 20 training samples; collecting 20 images per class per phone is
+  a safer starting point than the minimum.
+- The research flow evaluates validation examples after successful syncs and
+  evaluates the local held-out test split at the end. The merged evaluator later
+  scores the actual two-phone checkpoint on the combined held-out test set.
 
 **Inference:** A camera frame is preprocessed by the same helper and passed to
 the model; the UI displays the highest-scoring class label.
@@ -188,7 +199,7 @@ that split fixed.
 ### Compared conditions and meaning of each metric
 
 For each fixed split, the instrumentation experiment runs the same test examples
-through four conditions:
+through these conditions:
 
 1. **Untrained:** the model's initial state.
 2. **Local-only:** two independently trained clients, each evaluated on the
@@ -199,6 +210,9 @@ through four conditions:
    round.
 4. **Pooled-data reference:** one model trains on the union of both clients'
    training data. It is a centralized reference, not a deployed system.
+5. **Two-phone FedAvg:** for a captured research run, the final checkpoint
+   produced by the real two-phone app is loaded and evaluated on the same
+   combined held-out test set used by the pooled-data reference.
 
 All conditions use the same bundled model and number of training rounds.
 `iid` assigns half of every class to each client. `label_skew` assigns 90% of
@@ -226,17 +240,19 @@ write the first round that reaches 60% validation accuracy. This measures the
 single evaluator device running the comparison; FedAvg clients run one after
 the other in this test, so this is **not** a multi-phone speed result.
 
-The app also records completed training time, sync time, payload bytes sent and
-received, and validation scores after successful syncs when the Flowers
-validation set is present on the phone. These rows are saved in the app's
-`inference/results/live_metrics.csv`. Byte counts are app payload sizes, not
-radio-level network overhead. Each phone reports its own active round
-(local-training duration plus its sync duration); this is not a shared
-start-to-finish wall-clock measurement across both phones. `plot_results.py` exports PNG/PDF graphs. With
-multiple seeds, the comparison summary shows mean and sample standard
-deviation across seeds; this is not a confidence range across phones or data
-splits. Each `run_info.txt` records the Android model/build, app version,
-model-asset hash, split seed, and training seed.
+The app's research mode records capture/preprocessing duration, local-training
+time, synchronization time, app-payload bytes sent/received, per-phone
+validation/final-test metrics, and the final model checkpoint. Live logs are
+named `live_metrics-<run-id>-client-<id>.csv` in app-specific storage. Byte
+counts are application payload sizes, not radio-level network overhead. Each
+phone's active time is separate from the coordinator's manually started/stopped
+shared wall-clock time; the latter includes operator delay and is not enforced
+by a peer-completion barrier.
+
+`plot_results.py` exports PNG/PDF graphs. Multiple complete physical runs can
+be summarized across distinct seeds, but a single run is only a pilot and
+cannot support a statistical generalization. Each run's metadata records the
+device/build, model-asset hash, split seed, and training configuration.
 
 ### Run on Windows
 
@@ -264,43 +280,100 @@ uneven-data partition.
 
 ### Measuring an actual phone-to-phone sync
 
-The round comparison above runs its simulated clients on one device. To record
-the real app's training and sync activity, first prepare the Flowers validation
-images on **each** phone:
+The local algorithm comparison above simulates clients on one Android process.
+The following protocol captures real phone training, then compares the actual
+two-phone model with a one-device model trained on the union of the same training
+examples. Copying the dataset after the phone run is a separate research step;
+the photos remain on their phones during federated training.
 
-```powershell
-.\inference\run_experiment.ps1 -Dataset flowers -DeviceSerial <SERIAL> -PrepareOnly
-```
+1. Connect the two phones, open the app on both, and configure the **same**
+   run ID, split seed, and round budget. Set phone IDs to `0` (coordinator) and
+   `1` (peer). Both phones must use the same bundled-model hash.
+2. Capture labeled examples on each phone. Keep class meanings consistent and
+   collect a balanced number per class on both phones. The seeded split is
+   assigned locally; every class must appear in train, validation, and test.
+3. On phone 0, start the shared clock immediately before round 1. On both phones,
+   press **Train** once (one local epoch), then **Sync**. After both phones show a
+   successful completed round, phone 0 records the shared-round marker. Repeat
+   for every configured round; after the last round, stop the shared clock.
+   The marker is manual: confirm both phones completed the same round first.
+4. On both phones, press **Evaluate held-out test and export**. This requires the
+   full round budget and saves local metrics, the final checkpoint, photos,
+   features, split manifest, hashes, and run metadata under:
 
-Then use the app on both phones: collect examples for the same four labels,
-tap **Train**, and tap **Sync** on both. After a successful sync, the app checks
-the prepared Flowers validation images. Pull each phone's records using its
-own output name:
+   `Android/data/com.fyp.collaborite/files/research_runs/<run-id>/client-<id>/baseline_export`
 
-```powershell
-adb -s <SERIAL_A> pull /sdcard/Android/data/com.fyp.collaborite/files/inference/results/live_metrics.csv .\inference\results\phone-a.csv
-adb -s <SERIAL_B> pull /sdcard/Android/data/com.fyp.collaborite/files/inference/results/live_metrics.csv .\inference\results\phone-b.csv
-.\inference\.venv\Scripts\python.exe .\inference\plot_results.py .\inference\results --dataset flowers --partition iid --target-accuracy 0.6 --live-metrics .\inference\results\phone-a.csv .\inference\results\phone-b.csv --live-only
-```
+5. Pull the two exports to the computer and merge them. Use a distinct run ID
+   and split seed for each independent physical run:
 
-The live file reports training time, sync time, payload sizes, and the model's
-validation score after each successful sync. Keep both phones' files: the
-phones may have different speeds and may not finish a round at the same time.
-The accuracy target is only reported after a completed round; the app does not
-stop training automatically when that target is reached. For the Flowers
-score to mean what the labels say, assign the four capture buttons to daisy,
-dandelion, roses, and sunflowers in that order.
+   ```powershell
+   $runId = "phone-run-42"
+   New-Item -ItemType Directory -Force ".\inference\phone_exports\$runId" | Out-Null
+   adb -s <SERIAL_0> pull "/sdcard/Android/data/com.fyp.collaborite/files/research_runs/$runId/client-0/baseline_export" ".\inference\phone_exports\$runId\client-0"
+   adb -s <SERIAL_1> pull "/sdcard/Android/data/com.fyp.collaborite/files/research_runs/$runId/client-1/baseline_export" ".\inference\phone_exports\$runId\client-1"
+   .\inference\.venv\Scripts\python.exe .\inference\merge_phone_runs.py --client-0 ".\inference\phone_exports\$runId\client-0" --client-1 ".\inference\phone_exports\$runId\client-1" --output ".\inference\phone_exports\$runId\merged"
+   ```
+
+   The merge rejects mismatched run IDs, split seeds, model hashes, round
+   budgets, incomplete classes/splits, corrupt or missing files, duplicate
+   image content, or different final phone checkpoints.
+6. Run the matched one-device evaluator on a connected Android phone. Use a
+   seed equal to this run's split seed; repeat the entire capture/merge/evaluation
+   workflow with a new run ID and seed for each independent run:
+
+   ```powershell
+   .\inference\run_experiment.ps1 -Dataset captured -CapturedDatasetRoot ".\inference\phone_exports\$runId\merged" -Partition iid -Seeds 42 -DeviceSerial <EVALUATOR_SERIAL>
+   ```
+
+   The script takes the split seed and round budget from the merged dataset. Its
+   output `metrics.csv` contains the real `phone_fedavg` checkpoint and the
+   `pooled` one-device reference, both scored on the exact same combined
+   held-out test examples. It also retains local-only and simulated FedAvg
+   controls. Use the actual phone app's shared-clock row for two-phone elapsed
+   time and the pooled evaluator's round metrics for the one-device baseline;
+   they are distinct timing records, not a perfectly synchronized benchmark.
+
+   Pull the app logs as well. Phone 0's file contains the shared wall-clock
+   markers; both files contain device-specific timing and results:
+
+   ```powershell
+   adb -s <SERIAL_0> pull "/sdcard/Android/data/com.fyp.collaborite/files/inference/results/live_metrics-$runId-client-0.csv" ".\inference\results\live-$runId-client-0.csv"
+   adb -s <SERIAL_1> pull "/sdcard/Android/data/com.fyp.collaborite/files/inference/results/live_metrics-$runId-client-1.csv" ".\inference\results\live-$runId-client-1.csv"
+   .\inference\.venv\Scripts\python.exe .\inference\plot_results.py .\inference\results --dataset captured --partition iid --seeds 42 --target-accuracy 0.6 --live-metrics ".\inference\results\live-$runId-client-0.csv" ".\inference\results\live-$runId-client-1.csv"
+   ```
+
+This final command combines the two disjoint per-phone validation scores by
+sample count and pairs them with phone 0's shared-round timestamps. It creates
+`paired_time_to_accuracy.png`, `paired_validation_metrics.csv`, and
+`paired_time_to_target.csv`, including the pooled one-device curve when its
+matching evaluator results are present. This is a validation-based
+time-to-target analysis; final accuracy and loss must still come from the
+untouched combined test set.
+
+After repeating the complete protocol with distinct run IDs/seeds, summarize
+the final held-out metrics across runs with `--seeds 42 43 44`. Supply both
+phone log files for each run to the same `--live-metrics` command to plot each
+paired validation curve; never reuse one physical run's phone logs as multiple
+independent seeds.
+
+The shared clock is manual and has no network barrier: human delay between
+buttons can affect its elapsed value. Report it as coordinator-recorded
+end-to-end time, retain both raw CSVs, and do not claim a precise automated
+pair-wide timing measurement. The test set is not used for training or
+round-by-round validation. The post-run centralized baseline requires copying
+the captured examples to one evaluator device; document this separately from
+the federated run's data-locality property.
 
 ### Evidence boundaries
 
-The comparison harness runs on one Android process. Its FedAvg timing is not
-real multi-phone timing. The app's live records are designed to measure actual
-phone training, sync, payload size, and validation score, but no physical-phone
-results are included yet. Live phone runs report validation metrics at each
-successful sync; they do not yet report a final held-out test score for the
-phone-trained model. Neither tool measures battery use or radio-level network
-overhead. For a paper, repeat runs on phones, record device and Android versions
-and network conditions, and keep the original CSV files.
+The app now has a workflow to capture and compare a real two-phone checkpoint
+against the pooled one-device baseline on the same held-out test set, but no
+physical-phone results are included yet. The local FedAvg simulation is still
+not real multi-phone timing. The coordinator's wall clock is manual, the one-
+device baseline is measured on its evaluator device, and neither workflow
+measures battery use or radio-level network overhead. For a paper, repeat the
+full phone experiment across independent runs, record device/OS/build and
+network conditions, preserve raw exports and CSVs, and analyze uncertainty.
 
 ## Build and Run
 
@@ -358,19 +431,21 @@ your experiment records before using this README as a paper-submission profile:
 |---|---|
 | Dataset/source, licensing, collection procedure, class definitions | CIFAR-10 smoke subset and a four-class CC BY 2.0 Flowers subset are scripted; CIFAR-10 reuse terms and a domain-specific dataset study remain unresolved |
 | Number/model of physical devices, OS versions, and hardware variation | Not reported |
-| Per-device sample counts and IID/non-IID partition protocol | Offline two-client partitions are scripted; physical-client protocol remains unmeasured |
-| Train/validation/test split, leakage controls, and random seeds | Deterministic local splits and training seeds are recorded; the offline evaluator uses validation during training and reserves test images for the final score; physical-client protocol remains unmeasured |
-| Accuracy, precision/recall/F1, per-class results, and uncertainty across runs | Offline CSVs include classification metrics and confusion matrices; live phone logs include validation accuracy, cross-entropy, macro-F1, and inference latency; repeated phone runs and statistical analysis are still needed |
-| Local-only and other appropriate baseline results | Untrained, local-only, simulated FedAvg, and pooled-data conditions are implemented; results are not yet a completed study |
-| Synchronization duration, payload bytes, and failed rounds | App recording is implemented; collect and check real-phone CSVs |
-| CPU/memory, battery/energy, thermal behavior, and physical-phone inference latency | No physical-phone results are included; the current collected timing runs used an emulator |
-| Reproducible experiment scripts, raw result tables, and statistical analysis | Local scripts, raw CSV output, and descriptive multi-seed plots are implemented; physical measurements and statistical study are still required |
+| Per-device sample counts and IID/non-IID partition protocol | Per-phone research manifests record samples, labels, splits, and IDs; physical collection and balance still need to be documented |
+| Train/validation/test split, leakage controls, and random seeds | Seeded per-class local splits are recorded; the post-run evaluator reuses the same merged examples and leaves the test split out of training/validation |
+| Accuracy, precision/recall/F1, per-class results, and uncertainty across runs | The harness writes these scores and confusion matrices for the real phone checkpoint and pooled baseline; physical runs, repetitions, and statistical analysis are still needed |
+| Local-only and other appropriate baseline results | Untrained, local-only, simulated FedAvg, real two-phone FedAvg, and pooled-data conditions are implemented; no physical results are checked in |
+| Synchronization duration, payload bytes, and failed rounds | Per-phone telemetry and coordinator wall-clock markers are implemented; collect and inspect real-phone CSVs |
+| CPU/memory, battery/energy, thermal behavior, and physical-phone inference latency | Not measured by this workflow; add separate instrumentation if these are research claims |
+| Reproducible experiment scripts, raw result tables, and statistical analysis | Capture/merge/evaluation scripts and plots are implemented; retain raw phone exports and repeat complete independent runs |
 
-The evaluation harness is a local algorithmic comparison, not a reproducible
-multi-device benchmark. In particular, `Phase3FederatedAveragingTest` explicitly
-remains a TODO stub; `Phase2WeightTransmissionTest` simulates transfer by copying
-a file rather than exercising the network. A paper should report independently
-run experiments, not infer successful evaluation from these local conditions.
+The evaluation harness includes both a local algorithmic simulation and a
+workflow for evaluating the actual final phone checkpoint. In particular,
+`Phase3FederatedAveragingTest` explicitly remains a TODO stub;
+`Phase2WeightTransmissionTest` simulates transfer by copying a file rather than
+exercising the network. The research comparison uses the app's separate live
+two-phone path; a paper must report independent physical runs rather than infer
+successful network evaluation from those placeholder tests.
 
 Avoid claiming that this implementation is more accurate, faster, more scalable,
 or formally privacy-preserving than alternatives unless controlled experimental

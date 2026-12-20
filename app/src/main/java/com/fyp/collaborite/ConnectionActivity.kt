@@ -121,7 +121,10 @@ class ConnectionActivity : ComponentActivity(),TransferLearningHelper.Classifier
                 androidx.compose.material3.TextButton(onClick = {
                     wifiKtsManager.startTrainingManually()
                 }) {
-                    Text("Train", color = androidx.compose.material3.MaterialTheme.colorScheme.primary)
+                    Text(
+                        wifiKtsManager.researchTrainingButtonLabel,
+                        color = androidx.compose.material3.MaterialTheme.colorScheme.primary
+                    )
                 }
                 androidx.compose.material3.TextButton(onClick = {
                     wifiKtsManager.syncWeightsWithPeers()
@@ -219,6 +222,10 @@ class ConnectionActivity : ComponentActivity(),TransferLearningHelper.Classifier
         var codeNumber by remember {
             mutableStateOf(0)
         }
+        var researchRunId by remember { mutableStateOf("") }
+        var researchClientId by remember { mutableStateOf("0") }
+        var researchSplitSeed by remember { mutableStateOf("42") }
+        var researchRounds by remember { mutableStateOf("5") }
         var shouldShowCamera by remember { mutableStateOf(false) }
 
 
@@ -232,6 +239,116 @@ class ConnectionActivity : ComponentActivity(),TransferLearningHelper.Classifier
                     Text(text = "Loss:")
                     Text(text = tvLossConsumerPause.value)
                     Text(text = "Classified Value: ${classifiedValue.value}")
+                    Text(text = wifiKtsManager.researchSampleSummary.value)
+
+                    OutlinedTextField(
+                        value = researchRunId,
+                        onValueChange = { researchRunId = it },
+                        label = { Text("Research run ID (same on both phones)") },
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = researchClientId,
+                        onValueChange = { value ->
+                            if (value.all(Char::isDigit)) researchClientId = value
+                        },
+                        label = { Text("Phone ID (0 coordinator, 1 peer)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = researchSplitSeed,
+                        onValueChange = { value ->
+                            if (value.all(Char::isDigit)) researchSplitSeed = value
+                        },
+                        label = { Text("Split seed (same on both phones)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = researchRounds,
+                        onValueChange = { value ->
+                            if (value.all(Char::isDigit)) researchRounds = value
+                        },
+                        label = { Text("Maximum rounds (one local epoch each)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true
+                    )
+                    Button(
+                        enabled = researchRunId.isNotBlank() &&
+                            researchClientId in setOf("0", "1") &&
+                            researchSplitSeed.toIntOrNull() != null &&
+                            researchRounds.toIntOrNull() != null &&
+                            researchRounds.toIntOrNull()!! > 0,
+                        onClick = {
+                            runCatching {
+                                wifiKtsManager.configureResearchRun(
+                                    researchRunId.trim(),
+                                    researchClientId,
+                                    researchSplitSeed.toInt(),
+                                    researchRounds.toInt()
+                                )
+                            }.onFailure {
+                                Toast.makeText(
+                                    this@ConnectionActivity,
+                                    it.message ?: "Could not configure research run",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    ) {
+                        Text("Configure research run")
+                    }
+                    if (wifiKtsManager.isResearchCoordinator) {
+                        Button(onClick = {
+                            runCatching { wifiKtsManager.startSharedRunClock() }
+                                .onFailure {
+                                    Toast.makeText(
+                                        this@ConnectionActivity,
+                                        it.message,
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                        }) {
+                            Text("Start shared clock")
+                        }
+                        Button(onClick = {
+                            runCatching { wifiKtsManager.recordSharedRoundComplete() }
+                                .onFailure {
+                                    Toast.makeText(
+                                        this@ConnectionActivity,
+                                        it.message,
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                        }) {
+                            Text("Record shared round complete")
+                        }
+                        Button(onClick = {
+                            runCatching { wifiKtsManager.finishSharedRunClock() }
+                                .onFailure {
+                                    Toast.makeText(
+                                        this@ConnectionActivity,
+                                        it.message,
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                        }) {
+                            Text("Stop shared clock")
+                        }
+                    }
+                    Button(onClick = {
+                        runCatching { wifiKtsManager.finishResearchRun() }
+                            .onFailure {
+                                Toast.makeText(
+                                    this@ConnectionActivity,
+                                    it.message,
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                    }) {
+                        Text("Evaluate held-out test and export")
+                    }
 
                     InputField(label = "Start Discovery", onValueChange = {
                         codeNumber = it
@@ -325,21 +442,52 @@ class ConnectionActivity : ComponentActivity(),TransferLearningHelper.Classifier
         }
         return Bitmap.createScaledBitmap(image, width, height, true)
     }
-    private fun handleImageCapture(image: ImageProxy,className:String) {
+    private fun handleImageCapture(
+        image: ImageProxy,
+        className: String,
+        captureRequestedAtNanos: Long
+    ) {
         Log.d("PIPELINE", "[CAPTURE] Image captured for class=$className")
 
-        val imageRotation = image.imageInfo.rotationDegrees
-        val buffer = image.planes[0].buffer
-        val bytes = ByteArray(buffer.remaining())
+        var bitmap: Bitmap? = null
+        try {
+            val imageRotation = image.imageInfo.rotationDegrees
+            val buffer = image.planes[0].buffer
+            val bytes = ByteArray(buffer.remaining())
 
-        buffer.get(bytes)
-        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-        Log.d("PIPELINE", "[CAPTURE] Bitmap decoded: ${bitmap.width}x${bitmap.height}, rotation=$imageRotation")
-        
-        wifiKtsManager.transferLearningHelper.addSample(bitmap, className, imageRotation)
-        wifiKtsManager.sampleCount.value = wifiKtsManager.transferLearningHelper.getSampleCount()
-        Log.d("PIPELINE", "[CAPTURE] Sample added. Total samples: ${wifiKtsManager.sampleCount.value}")
-        image.close()
+            buffer.get(bytes)
+            bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                ?: throw IllegalArgumentException("Could not decode captured image")
+            Log.d(
+                "PIPELINE",
+                "[CAPTURE] Bitmap decoded: ${bitmap.width}x${bitmap.height}, rotation=$imageRotation"
+            )
+
+            if (wifiKtsManager.isResearchConfigured) {
+                val stored = wifiKtsManager.addResearchCapture(
+                    bitmap,
+                    className,
+                    imageRotation,
+                    captureRequestedAtNanos
+                )
+                Log.d("ResearchMetrics", "Saved ${stored.sampleId} as ${stored.split}")
+            } else {
+                wifiKtsManager.transferLearningHelper.addSample(bitmap, className, imageRotation)
+            }
+            wifiKtsManager.sampleCount.value =
+                wifiKtsManager.transferLearningHelper.getSampleCount()
+            Log.d("PIPELINE", "[CAPTURE] Sample count: ${wifiKtsManager.sampleCount.value}")
+        } catch (error: Exception) {
+            Log.e("ResearchMetrics", "Could not process captured image", error)
+            Toast.makeText(
+                applicationContext,
+                error.message ?: "Could not process captured image",
+                Toast.LENGTH_LONG
+            ).show()
+        } finally {
+            bitmap?.recycle()
+            image.close()
+        }
     }
 
     private fun getOutputDirectory(): File {
