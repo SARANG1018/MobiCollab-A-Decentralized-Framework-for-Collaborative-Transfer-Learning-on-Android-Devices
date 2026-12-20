@@ -9,6 +9,10 @@
 /.idea/assetWizardSettings.xml
 .DS_Store
 /build
+/inference/data/
+/inference/results/
+/inference/.venv/
+/inference/__pycache__/
 /captures
 .externalNativeBuild
 .cxx

@@ -50,6 +50,11 @@ android {
         }
     }
 }
+
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+    exclude("**/prev/**")
+}
+
 project.ext.set("ASSET_DIR", "${projectDir}/src/main/assets")
 
 apply {

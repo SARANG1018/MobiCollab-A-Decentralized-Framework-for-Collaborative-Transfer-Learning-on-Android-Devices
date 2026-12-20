@@ -43,6 +43,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.random.Random
 
 
 class TransferLearningHelper(
@@ -62,6 +63,8 @@ class TransferLearningHelper(
     private var targetWidth: Int = 0
     private var targetHeight: Int = 0
     private val handler = Handler(Looper.getMainLooper())
+    @Volatile
+    var trainingEpochListener: ((Long, Int, Float) -> Unit)? = null
 
     init {
         if (setupModelPersonalization()) {
@@ -413,12 +416,10 @@ class TransferLearningHelper(
 
     // Start training process
     fun startTraining() {
-        if (interpreter == null) {
-            setupModelPersonalization()
+        if (interpreter == null && !setupModelPersonalization()) {
+            throw IllegalStateException("Model initialization failed")
         }
 
-        // Create new thread for training process.
-        executor = Executors.newSingleThreadExecutor()
         val trainBatchSize = getTrainBatchSize()
 
         if (trainingSamples.size < trainBatchSize) {
@@ -430,59 +431,54 @@ class TransferLearningHelper(
             )
         }
 
+        executor = Executors.newSingleThreadExecutor()
         executor?.execute {
-            synchronized(lock) {
-                var avgLoss: Float
-
-                // Keep training until the helper pause or close.
-                while (executor?.isShutdown == false) {
-                    var totalLoss = 0f
-                    var numBatchesProcessed = 0
-
-                    // Shuffle training samples to reduce overfitting and
-                    // variance.
-                    trainingSamples.shuffle()
-
-                    trainingBatches(trainBatchSize)
-                        .forEach { trainingSamples ->
-                            val trainingBatchBottlenecks =
-                                MutableList(trainBatchSize) {
-                                    FloatArray(
-                                        BOTTLENECK_SIZE
-                                    )
-                                }
-
-                            val trainingBatchLabels =
-                                MutableList(trainBatchSize) {
-                                    FloatArray(
-                                        classes.size
-                                    )
-                                }
-
-                            // Copy a training sample list into two different
-                            // input training lists.
-                            trainingSamples.forEachIndexed { index, trainingSample ->
-                                trainingBatchBottlenecks[index] =
-                                    trainingSample.bottleneck
-                                trainingBatchLabels[index] =
-                                    trainingSample.label
-                            }
-
-                            val loss = training(
-                                trainingBatchBottlenecks,
-                                trainingBatchLabels
-                            )
-                            totalLoss += loss
-                            numBatchesProcessed++
-                        }
-
-                    // Calculate the average loss after training all batches.
-                    avgLoss = totalLoss / numBatchesProcessed
-                    handler.post {
-                        classifierListener?.onLossResults(avgLoss)
-                    }
+            while (executor?.isShutdown == false) {
+                val avgLoss = trainOneEpoch(SystemClock.elapsedRealtimeNanos())
+                handler.post {
+                    classifierListener?.onLossResults(avgLoss)
                 }
             }
+        }
+    }
+
+    fun trainOneEpoch(seed: Long): Float {
+        synchronized(lock) {
+            if (interpreter == null && !setupModelPersonalization()) {
+                throw IllegalStateException("Model initialization failed")
+            }
+
+            val trainBatchSize = getTrainBatchSize()
+            if (trainingSamples.size < trainBatchSize) {
+                throw IllegalStateException("At least one training sample is required")
+            }
+
+            val epochStartedAt = SystemClock.elapsedRealtimeNanos()
+            trainingSamples.shuffle(Random(seed))
+            var totalLoss = 0f
+            var batchesProcessed = 0
+
+            trainingBatches(trainBatchSize).forEach { batch ->
+                val bottlenecks = Array(trainBatchSize) { FloatArray(BOTTLENECK_SIZE) }
+                val labels = Array(trainBatchSize) { FloatArray(classes.size) }
+
+                batch.forEachIndexed { index, sample ->
+                    bottlenecks[index] = sample.bottleneck
+                    labels[index] = sample.label
+                }
+
+                totalLoss += training(bottlenecks.toMutableList(), labels.toMutableList())
+                batchesProcessed++
+            }
+
+            check(batchesProcessed > 0) { "No training batches were produced" }
+            val meanLoss = totalLoss / batchesProcessed
+            trainingEpochListener?.invoke(
+                SystemClock.elapsedRealtimeNanos() - epochStartedAt,
+                trainingSamples.size,
+                meanLoss
+            )
+            return meanLoss
         }
     }
 
@@ -547,36 +543,30 @@ class TransferLearningHelper(
     }
 
     // Invokes inference on the given image batches.
-    fun classify(bitmap: Bitmap, rotation: Int) {
+    fun classify(bitmap: Bitmap, rotation: Int): List<Category>? {
         Log.d(TAG, "[CLASSIFY] Starting inference...")
-        processInputImage(bitmap, rotation)?.let { image ->
-            synchronized(lock) {
-                if (interpreter == null) {
-                    setupModelPersonalization()
-                }
-
-                // Inference time is the difference between the system time at the start and finish of the
-                // process
-                var inferenceTime = SystemClock.uptimeMillis()
-
-                val inputs: MutableMap<String, Any> = HashMap()
-                inputs[INFERENCE_INPUT_KEY] = image.buffer
-
-                val outputs: MutableMap<String, Any> = HashMap()
-                val output = TensorBuffer.createFixedSize(
-                    intArrayOf(1, 4),
-                    DataType.FLOAT32
-                )
-                outputs[INFERENCE_OUTPUT_KEY] = output.buffer
-
-                interpreter?.runSignature(inputs, outputs, INFERENCE_KEY)
-                val tensorLabel = TensorLabel(classes.keys.toList(), output)
-                val result = tensorLabel.categoryList
-
-                inferenceTime = SystemClock.uptimeMillis() - inferenceTime
-
-                classifierListener?.onResults(result, inferenceTime)
+        val image = processInputImage(bitmap, rotation) ?: return null
+        return synchronized(lock) {
+            if (interpreter == null && !setupModelPersonalization()) {
+                return@synchronized null
             }
+
+            val startTime = SystemClock.uptimeMillis()
+            val inputs: MutableMap<String, Any> = HashMap()
+            inputs[INFERENCE_INPUT_KEY] = image.buffer
+
+            val outputs: MutableMap<String, Any> = HashMap()
+            val output = TensorBuffer.createFixedSize(
+                intArrayOf(1, NUM_CLASSES),
+                DataType.FLOAT32
+            )
+            outputs[INFERENCE_OUTPUT_KEY] = output.buffer
+
+            interpreter?.runSignature(inputs, outputs, INFERENCE_KEY)
+            val result = TensorLabel(classes.keys.toList(), output).categoryList
+            val inferenceTime = SystemClock.uptimeMillis() - startTime
+            classifierListener?.onResults(result, inferenceTime)
+            result
         }
     }
 

@@ -1,10 +1,15 @@
 package com.fyp.collaborite.distributed.wifi
 
 import android.util.Log
+import android.os.SystemClock
+import java.io.IOException
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import com.fyp.collaborite.ConnectionActivity
+import com.fyp.collaborite.inference.DatasetManifest
+import com.fyp.collaborite.inference.InferenceEvaluator
+import com.fyp.collaborite.inference.LiveExperimentTelemetry
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.AdvertisingOptions
 import com.google.android.gms.nearby.connection.ConnectionInfo
@@ -50,6 +55,23 @@ class WifiKtsManager(val activity: ConnectionActivity) {
     private var waitingForPeers = false
     private var currentSyncGeneration = 0
     private val weightsLock = ReentrantLock()
+    private val telemetry = LiveExperimentTelemetry(activity.applicationContext)
+    private val measurementLock = Any()
+    private var measurementRound = 0
+    private var localTrainingElapsedNanos = 0L
+    private var cumulativeActiveElapsedNanos = 0L
+    private var activeSyncMeasurement: ActiveSyncMeasurement? = null
+
+    private data class ActiveSyncMeasurement(
+        val round: Int,
+        val startedAtNanos: Long,
+        var localTrainingNanos: Long,
+        val peerCount: Int,
+        var txPayloadBytesAttempted: Long = 0,
+        var rxPayloadBytesReceived: Long = 0,
+        var syncDurationNanos: Long = 0,
+        var cumulativeActiveNanos: Long = 0
+    )
 
     private val checkpointDir: File by lazy {
         File(activity.filesDir, "federated_checkpoints").apply {
@@ -66,6 +88,7 @@ class WifiKtsManager(val activity: ConnectionActivity) {
             context=activity.applicationContext,
             classifierListener = activity
         )
+        transferLearningHelper.trainingEpochListener = ::recordTrainingEpoch
     }
 
     // Manually start training (triggered by Train button)
@@ -82,12 +105,21 @@ class WifiKtsManager(val activity: ConnectionActivity) {
             return
         }
 
+        if (isSyncing) {
+            android.widget.Toast.makeText(activity, "Wait for sync to finish", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+
         if (isTraining) {
             Log.w("WIFI", "Training already in progress")
             android.widget.Toast.makeText(activity, "Training already running", android.widget.Toast.LENGTH_SHORT).show()
             return
         }
 
+        synchronized(measurementLock) {
+            measurementRound++
+            localTrainingElapsedNanos = 0L
+        }
         Log.d("WIFI", "Starting training with $currentSamples samples...")
         isTraining = true
 
@@ -103,12 +135,119 @@ class WifiKtsManager(val activity: ConnectionActivity) {
         }
     }
 
+    private fun recordTrainingEpoch(durationNanos: Long, sampleCount: Int, loss: Float) {
+        synchronized(measurementLock) {
+            if (measurementRound == 0) measurementRound = 1
+            localTrainingElapsedNanos += durationNanos
+        }
+        telemetry.recordTrainingEpoch(durationNanos, sampleCount, loss)
+    }
+
+    private fun beginSyncMeasurement() {
+        synchronized(measurementLock) {
+            if (measurementRound == 0) measurementRound = 1
+            activeSyncMeasurement = ActiveSyncMeasurement(
+                round = measurementRound,
+                startedAtNanos = SystemClock.elapsedRealtimeNanos(),
+                localTrainingNanos = localTrainingElapsedNanos,
+                peerCount = connectedPeers.size
+            )
+        }
+    }
+
+    private fun updateSyncTrainingMeasurement() {
+        synchronized(measurementLock) {
+            activeSyncMeasurement?.localTrainingNanos = localTrainingElapsedNanos
+        }
+    }
+
+    private fun recordOutgoingPayload(payloadBytes: Long, peerCount: Int) {
+        synchronized(measurementLock) {
+            activeSyncMeasurement?.let {
+                it.txPayloadBytesAttempted += payloadBytes * peerCount
+            }
+        }
+    }
+
+    private fun recordIncomingPayload(payloadBytes: Long) {
+        synchronized(measurementLock) {
+            activeSyncMeasurement?.rxPayloadBytesReceived =
+                (activeSyncMeasurement?.rxPayloadBytesReceived ?: 0L) + payloadBytes
+        }
+    }
+
+    private fun finishSyncMeasurement(outcome: String) {
+        val durationNanos = SystemClock.elapsedRealtimeNanos()
+        val measurement = synchronized(measurementLock) {
+            activeSyncMeasurement?.also {
+                activeSyncMeasurement = null
+                val syncDurationNanos = durationNanos - it.startedAtNanos
+                cumulativeActiveElapsedNanos += it.localTrainingNanos + syncDurationNanos
+                it.syncDurationNanos = syncDurationNanos
+                it.cumulativeActiveNanos = cumulativeActiveElapsedNanos
+                if (measurementRound == it.round) localTrainingElapsedNanos = 0L
+            }
+        } ?: return
+        telemetry.recordSyncRound(
+            round = measurement.round,
+            syncDurationNanos = measurement.syncDurationNanos,
+            localTrainingNanos = measurement.localTrainingNanos,
+            txPayloadBytesAttempted = measurement.txPayloadBytesAttempted,
+            rxPayloadBytesReceived = measurement.rxPayloadBytesReceived,
+            peerCount = measurement.peerCount,
+            cumulativeActiveNanos = measurement.cumulativeActiveNanos,
+            outcome = outcome
+        )
+    }
+
+    private fun recordLiveValidationMetrics() {
+        val datasetRoot = File(
+            activity.getExternalFilesDir(null) ?: activity.filesDir,
+            "inference/data/flowers"
+        )
+        val manifest = File(datasetRoot, "manifest.tsv")
+        if (!manifest.isFile) {
+            Log.i("ResearchMetrics", "No Flowers validation set found; live accuracy was not recorded.")
+            return
+        }
+
+        try {
+            val examples = DatasetManifest.read(datasetRoot, manifest)
+                .filter { it.split == "validation" && it.partition == "iid" }
+                .sortedBy { it.sampleId }
+            require(examples.isNotEmpty()) { "Flowers validation split is empty" }
+            val report = InferenceEvaluator(transferLearningHelper).evaluate(examples.asSequence())
+            val (round, cumulativeNanos) = synchronized(measurementLock) {
+                measurementRound to cumulativeActiveElapsedNanos
+            }
+            val scores = report.classification
+            telemetry.recordValidation(
+                round = round,
+                sampleCount = scores.sampleCount,
+                accuracy = scores.accuracy,
+                meanCrossEntropy = scores.meanCrossEntropy,
+                macroF1 = scores.macroF1,
+                latencyP50Ms = report.latencyP50Ms,
+                latencyP95Ms = report.latencyP95Ms,
+                cumulativeActiveNanos = cumulativeNanos
+            )
+        } catch (error: IOException) {
+            Log.e("ResearchMetrics", "Could not read the Flowers validation set.", error)
+        } catch (error: IllegalArgumentException) {
+            Log.e("ResearchMetrics", "Flowers validation data is invalid.", error)
+        } catch (error: IllegalStateException) {
+            Log.e("ResearchMetrics", "Could not evaluate the synced model.", error)
+        }
+    }
+
     // stop training, send weights, wait for peers, run fedavg, inject result
     fun syncWeightsWithPeers() {
         if (isSyncing) {
             android.widget.Toast.makeText(activity, "Sync already in progress", android.widget.Toast.LENGTH_SHORT).show()
             return
         }
+
+        beginSyncMeasurement()
 
         // pause training if running
         if (isTraining) {
@@ -133,9 +272,11 @@ class WifiKtsManager(val activity: ConnectionActivity) {
 
         // send weights to all peers
         val sent = sendModelWeights()
+        updateSyncTrainingMeasurement()
         if (!sent && connectedPeers.isNotEmpty()) {
             syncStatus.value = "Send failed"
             isSyncing = false
+            finishSyncMeasurement("send_failed")
             return
         }
 
@@ -143,6 +284,7 @@ class WifiKtsManager(val activity: ConnectionActivity) {
             // no peers - just keep local weights
             syncStatus.value = "No peers connected"
             isSyncing = false
+            finishSyncMeasurement("no_peers")
             android.widget.Toast.makeText(activity, "No peers to sync with", android.widget.Toast.LENGTH_SHORT).show()
             return
         }
@@ -165,6 +307,7 @@ class WifiKtsManager(val activity: ConnectionActivity) {
                     if (mySyncGen == currentSyncGeneration) {
                         isSyncing = false
                         syncStatus.value = "Sync timed out (${receivedPeerWeights.size}/${connectedPeers.size} replied)"
+                        finishSyncMeasurement("timeout")
                         CoroutineScope(Dispatchers.Main).launch {
                             android.widget.Toast.makeText(
                                 activity,
@@ -197,6 +340,7 @@ class WifiKtsManager(val activity: ConnectionActivity) {
                 Log.e("WIFI", "Failed to extract local weights")
                 syncStatus.value = "FedAvg failed: local extract error"
                 isSyncing = false
+                finishSyncMeasurement("local_weight_read_failed")
                 return
             }
 
@@ -251,6 +395,7 @@ class WifiKtsManager(val activity: ConnectionActivity) {
                 transferLearningHelper.restoreWeights(localCkpt)
                 syncStatus.value = "FedAvg skipped: not enough peers"
                 isSyncing = false
+                finishSyncMeasurement("not_enough_peers")
                 return
             }
 
@@ -262,6 +407,7 @@ class WifiKtsManager(val activity: ConnectionActivity) {
                 transferLearningHelper.restoreWeights(localCkpt)
                 syncStatus.value = "FedAvg failed"
                 isSyncing = false
+                finishSyncMeasurement("averaging_failed")
                 return
             }
 
@@ -271,9 +417,13 @@ class WifiKtsManager(val activity: ConnectionActivity) {
                 Log.e("WIFI", "Failed to inject averaged weights")
                 syncStatus.value = "FedAvg inject failed"
                 isSyncing = false
+                finishSyncMeasurement("weight_injection_failed")
                 return
             }
 
+            finishSyncMeasurement("success")
+            syncStatus.value = "Checking validation images..."
+            recordLiveValidationMetrics()
             syncStatus.value = "Synced ✓ (${allWeights.size} devices)"
             isSyncing = false
 
@@ -291,6 +441,7 @@ class WifiKtsManager(val activity: ConnectionActivity) {
             Log.e("WIFI", "FedAvg error: ${e.message}", e)
             syncStatus.value = "FedAvg error"
             isSyncing = false
+            finishSyncMeasurement("error")
         }
     }
 
@@ -343,6 +494,7 @@ class WifiKtsManager(val activity: ConnectionActivity) {
                 val payload = buf.array()
 
                 Log.d("WIFI", "Attempt $attempt: Sending ${payload.size} bytes (4 header + ${weightBytes.size} weights, $sampleCount samples)")
+                recordOutgoingPayload(payload.size.toLong(), connectedPeers.size)
 
                 connectionsClient.sendPayload(
                     connectedPeers,
@@ -461,6 +613,7 @@ class WifiKtsManager(val activity: ConnectionActivity) {
 
                 // parse sample count (first 4 bytes) + checkpoint bytes
                 payload.asBytes()?.let { rawBytes ->
+                    recordIncomingPayload(rawBytes.size.toLong())
                     try {
                         if (rawBytes.size < 5) {
                             Log.e("WIFI", "Payload too small: ${rawBytes.size} bytes")
